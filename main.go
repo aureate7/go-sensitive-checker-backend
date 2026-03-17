@@ -10,8 +10,9 @@ import (
 )
 
 type detectReq struct {
-	Text       string   `json:"text"`
-	Categories []string `json:"categories"`
+	Text       string         `json:"text"`
+	Categories []string       `json:"categories"`
+	Options    *DetectOptions `json:"options,omitempty"`
 }
 
 func main() {
@@ -38,7 +39,7 @@ func main() {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "text required"})
 			return
 		}
-		res := detector.Detect(req.Text, req.Categories)
+		res := detector.DetectWithOptions(req.Text, req.Categories, req.Options)
 		c.JSON(http.StatusOK, res)
 	})
 

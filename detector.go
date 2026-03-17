@@ -4,9 +4,10 @@ import (
 	"bufio"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
 )
 
 // 分类键
@@ -45,38 +46,59 @@ var CategoryDisplay = map[string]string{
 }
 
 type Detector struct {
-	basePath       string
+	basePath string
+	config   DetectorConfig
+
+	defaultOptions DetectOptions
+
 	sensitiveWords map[string]map[string]struct{} // cat -> set(word)
 	automata       map[string]*ACAutomaton        // cat -> AC
-	reNoSymbol     *regexp.Regexp
+	fuzzyIndex     map[string]*AliasIndex         // cat -> fuzzy alias index
+	pinyinIndex    map[string]*AliasIndex         // cat -> pinyin alias index
+
+	normalizer    *Normalizer
+	fuzzyMatcher  *FuzzyMatcher
+	pinyinMatcher *PinyinMatcher
 }
 
 func NewDetector(basePath string) *Detector {
+	return NewDetectorWithConfig(basePath, DefaultDetectorConfig(basePath))
+}
+
+func NewDetectorWithConfig(basePath string, cfg DetectorConfig) *Detector {
+	normalizer := NewNormalizer()
 	d := &Detector{
 		basePath:       basePath,
+		config:         cfg,
+		defaultOptions: cfg.DefaultOptions,
 		sensitiveWords: make(map[string]map[string]struct{}),
 		automata:       make(map[string]*ACAutomaton),
-		reNoSymbol:     regexp.MustCompile(`[^\p{L}\p{N}_，。]`),
+		fuzzyIndex:     make(map[string]*AliasIndex),
+		pinyinIndex:    make(map[string]*AliasIndex),
+		normalizer:     normalizer,
+		fuzzyMatcher:   NewFuzzyMatcher(normalizer),
+		pinyinMatcher:  NewPinyinMatcher(normalizer, cfg.PinyinAliasPath, cfg.EnableAutoPinyin, cfg.EnablePinyinInitials),
 	}
 	for cat := range CategoryDisplay {
 		d.sensitiveWords[cat] = make(map[string]struct{})
 	}
 	d.loadSensitiveWords()
 	d.buildAutomata()
+	d.buildEnhancedIndexes()
 	return d
 }
 
 // ================= 词库加载 =================
 
 func (d *Detector) loadSensitiveWords() {
-	// 目录与 Python 版本保持一致
+	// 目录与历史版本保持一致，并兼容当前 temp 文件命名。
 	d.loadFiles([]string{
 		"政治敏感词/政治高敏感词(不含数字不含人名).txt",
 		"政治敏感词/政治高敏感词(含数字).txt",
 	}, PoliticalHigh)
 
 	d.loadFiles([]string{
-		"政治敏感词/政治低敏感词(不含数字).txt",
+		"政治敏感词/政治低敏感词(不含数字不含人名).txt",
 		"政治敏感词/政治低敏感词(含数字).txt",
 	}, PoliticalLow)
 
@@ -90,13 +112,13 @@ func (d *Detector) loadSensitiveWords() {
 	}, PoliticalBanned)
 
 	d.loadFiles([]string{
-		"政治敏感词/违禁词/违禁词（总）.txt",
+		"政治敏感词/违禁词/违禁词（总）(不含数字不含人名).txt",
 		"政治敏感词/违禁词/违禁词（含数字）.txt",
 	}, PoliticalProhib)
 
 	d.loadFiles([]string{
 		"暴恐类敏感词/暴恐高敏感词(不含数字).txt",
-		"暴恐类敏感词/暴恐高敏感词(含数字).txt",
+		"暴恐类敏感词/暴恐高敏感词(含数字).txt", // 可选，文件不存在时自动跳过
 	}, ViolentHigh)
 
 	d.loadFiles([]string{
@@ -110,6 +132,7 @@ func (d *Detector) loadSensitiveWords() {
 
 	d.loadFiles([]string{
 		"涉黄类敏感词/涉黄高敏感词（添加版）.txt",
+		"涉黄类敏感词/涉黄高敏感词（同音替换）.txt",
 	}, PornHigh)
 
 	d.loadFiles([]string{
@@ -127,6 +150,7 @@ func (d *Detector) loadSensitiveWords() {
 
 	d.loadFiles([]string{
 		"拉人广告敏感词/高敏感词.txt",
+		"拉人广告敏感词/高敏感词(同音替换).txt",
 	}, AdvertisingHigh)
 
 	d.loadFiles([]string{
@@ -167,22 +191,40 @@ func (d *Detector) buildAutomata() {
 	}
 }
 
+func (d *Detector) buildEnhancedIndexes() {
+	for cat, set := range d.sensitiveWords {
+		d.fuzzyIndex[cat] = d.fuzzyMatcher.BuildAliasIndex(set)
+		d.pinyinIndex[cat] = d.pinyinMatcher.BuildAliasIndex(set)
+	}
+}
+
 // ================= 检测与统计 =================
 
 type DetectRequest struct {
-	Text       string   `json:"text"`
-	Categories []string `json:"categories"` // 可选；为空时使用全部分类
+	Text       string         `json:"text"`
+	Categories []string       `json:"categories"` // 可选；为空时使用全部分类
+	Options    *DetectOptions `json:"options,omitempty"`
 }
 
 type WordHit struct {
-	Word              string `json:"word"`
-	CountRaw          int    `json:"count_raw"`
-	CountNoSymbol     int    `json:"count_no_symbol"`
-	TotalCount        int    `json:"total_count"`
-	Level             string `json:"level"`          // high/low（单字降级低）
-	OriginalLevel     string `json:"original_level"` // 类别原生级别
-	PositionsRaw      []int  `json:"positions_raw"`  // rune 开始下标
-	PositionsNoSymbol []int  `json:"positions_no_symbol"`
+	Word                string   `json:"word"`
+	Category            string   `json:"category"`
+	CountRaw            int      `json:"count_raw"`
+	CountNoSymbol       int      `json:"count_no_symbol"`
+	CountNormalized     int      `json:"count_normalized"`
+	CountFuzzy          int      `json:"count_fuzzy"`
+	CountPinyin         int      `json:"count_pinyin"`
+	TotalCount          int      `json:"total_count"`
+	OccurrenceCount     int      `json:"occurrence_count"`
+	Level               string   `json:"level"`          // high/low（单字降级低）
+	OriginalLevel       string   `json:"original_level"` // 类别原生级别
+	MatchMethods        []string `json:"match_methods"`
+	Positions           []int    `json:"positions"`
+	PositionsRaw        []int    `json:"positions_raw"` // rune 开始下标
+	PositionsNoSymbol   []int    `json:"positions_no_symbol"`
+	PositionsNormalized []int    `json:"positions_normalized"`
+	PositionsFuzzy      []int    `json:"positions_fuzzy"`
+	PositionsPinyin     []int    `json:"positions_pinyin"`
 }
 
 type CategoryResult struct {
@@ -191,15 +233,31 @@ type CategoryResult struct {
 	Stats map[string]int `json:"stats"` // {"high":x,"low":y}
 }
 
+type MaskSuggestion struct {
+	SensitiveWord string   `json:"sensitive_word"`
+	Category      string   `json:"category"`
+	RiskLevel     string   `json:"risk_level"`
+	MatchedTexts  []string `json:"matched_texts"`
+}
+
 type DetectResponse struct {
-	HasSensitive     bool                      `json:"has_sensitive"`
-	TotalCount       int                       `json:"total_count"`
-	Categories       map[string]CategoryResult `json:"categories"`
-	DetectedWords    []WordHit                 `json:"detected_words"`
-	RiskLevel        string                    `json:"risk_level"` // safe/low/high
-	CategorySummary  map[string]map[string]int `json:"category_summary"`
-	SimilarWords     []any                     `json:"similar_words"`     // 保留字段（本实现未启用）
-	SimilarSensitive bool                      `json:"similar_sensitive"` // 与 Python 版本保持字段一致
+	HasSensitive         bool                      `json:"has_sensitive"`
+	TotalCount           int                       `json:"total_count"`
+	TotalOccurrenceCount int                       `json:"total_occurrence_count"`
+	TextWordCount        int                       `json:"text_word_count"`
+	TextTotal            int                       `json:"text_total"`
+	RiskOccurrence       map[string]int            `json:"risk_occurrence"`
+	Categories           map[string]CategoryResult `json:"categories"`
+	DetectedWords        []WordHit                 `json:"detected_words"`
+	RiskLevel            string                    `json:"risk_level"` // safe/low/high
+	CategorySummary      map[string]map[string]int `json:"category_summary"`
+	SimilarWords         []any                     `json:"similar_words"`     // 保留字段
+	SimilarSensitive     bool                      `json:"similar_sensitive"` // 保持兼容
+	NormalizedText       string                    `json:"normalized_text"`
+	NormalizedAggressive string                    `json:"normalized_aggressive_text"`
+	AppliedOptions       DetectOptions             `json:"applied_options"`
+	HitEvidences         []HitEvidence             `json:"hit_evidences"`
+	MaskSuggestions      []MaskSuggestion          `json:"mask_suggestions"`
 }
 
 func (d *Detector) levelOf(category, word string) (level, original string) {
@@ -225,79 +283,190 @@ func runeCount(s string) int {
 }
 
 func (d *Detector) Detect(text string, categories []string) DetectResponse {
-	// 类别选择
-	if len(categories) == 0 {
-		for cat := range d.automata {
-			categories = append(categories, cat)
-		}
+	return d.DetectWithOptions(text, categories, nil)
+}
+
+func (d *Detector) DetectWithOptions(text string, categories []string, options *DetectOptions) DetectResponse {
+	cats := d.resolveCategories(categories)
+	applied := d.resolveOptions(options)
+
+	normalized := d.normalizer.NormalizeTextWithOptions(text, applied)
+	aggressive := d.normalizer.NormalizeTextAggressiveWithOptions(text, applied)
+	textNoSymbol, noSymbolMap := stripSymbolsWithMap(text)
+
+	type occurrenceInfo struct {
+		Word        string
+		Category    string
+		RiskLevel   string
+		MatchedText string
 	}
-	textNoSymbol := d.reNoSymbol.ReplaceAllString(text, "")
+	type maskGroupAgg struct {
+		SensitiveWord string
+		Category      string
+		RiskLevel     string
+		MatchedSet    map[string]struct{}
+	}
 
 	resp := DetectResponse{
-		Categories:       map[string]CategoryResult{},
-		CategorySummary:  map[string]map[string]int{},
-		RiskLevel:        "safe",
-		SimilarWords:     []any{},
-		SimilarSensitive: true, // 与你的新版本保持一致
+		Categories:           map[string]CategoryResult{},
+		CategorySummary:      map[string]map[string]int{},
+		RiskLevel:            "safe",
+		RiskOccurrence:       map[string]int{"high": 0, "medium": 0, "low": 0},
+		SimilarWords:         []any{},
+		SimilarSensitive:     true,
+		NormalizedText:       normalized.NormalizedText,
+		NormalizedAggressive: aggressive.NormalizedText,
+		AppliedOptions:       applied,
+		HitEvidences:         make([]HitEvidence, 0, 32),
+		MaskSuggestions:      make([]MaskSuggestion, 0, 16),
 	}
+	resp.TextWordCount = countTextWords(text)
+	resp.TextTotal = resp.TextWordCount
 
-	for _, cat := range categories {
+	const maxEvidences = 6000
+	occurrenceMap := make(map[string]occurrenceInfo, 64)
+	maskGroupMap := make(map[string]*maskGroupAgg, 32)
+
+	for _, cat := range cats {
 		A := d.automata[cat]
 		if A == nil {
 			continue
 		}
-		type agg struct {
-			countRaw, countNoSymbol int
-			posRaw, posNoSymbol     []int
-		}
-		aggm := map[string]*agg{}
 
-		// 原文
-		for _, m := range A.Search(text) {
-			a := aggm[m.Word]
-			if a == nil {
-				a = &agg{}
-				aggm[m.Word] = a
+		aggm := map[string]*wordAgg{}
+		wordOccurrenceSet := map[string]map[string]struct{}{}
+
+		addHit := func(word, matchType string, start, end int, normalizedUsed, pinyinUsed bool) {
+			if word == "" || start < 0 || end <= start {
+				return
 			}
-			a.countRaw++
-			a.posRaw = append(a.posRaw, m.Start)
+			matchedText := safeSliceRunes(text, start, end)
+			if strings.TrimSpace(matchedText) == "" {
+				return
+			}
+
+			a := aggm[word]
+			if a == nil {
+				a = newWordAgg(word, cat)
+				aggm[word] = a
+			}
+			a.add(matchType, start)
+
+			rangeKey := strconv.Itoa(start) + ":" + strconv.Itoa(end)
+			if wordOccurrenceSet[word] == nil {
+				wordOccurrenceSet[word] = map[string]struct{}{}
+			}
+			wordOccurrenceSet[word][rangeKey] = struct{}{}
+
+			occKey := cat + "@@" + word + "@@" + rangeKey
+			if _, ok := occurrenceMap[occKey]; !ok {
+				lvl, _ := d.levelOf(cat, word)
+				occurrenceMap[occKey] = occurrenceInfo{
+					Word:        word,
+					Category:    cat,
+					RiskLevel:   lvl,
+					MatchedText: matchedText,
+				}
+			}
+
+			if len(resp.HitEvidences) < maxEvidences {
+				resp.HitEvidences = append(resp.HitEvidences, HitEvidence{
+					Word:           word,
+					Category:       cat,
+					MatchType:      matchType,
+					MatchedText:    matchedText,
+					Start:          start,
+					End:            end,
+					NormalizedUsed: normalizedUsed,
+					PinyinUsed:     pinyinUsed,
+				})
+			}
 		}
-		// 去符号
-		for _, m := range A.Search(textNoSymbol) {
-			a := aggm[m.Word]
-			if a == nil {
-				a = &agg{}
-				aggm[m.Word] = a
+
+		if applied.ExactMatch {
+			for _, m := range A.Search(text) {
+				addHit(m.Word, matchTypeExactRaw, m.Start, m.End, false, false)
 			}
-			a.countNoSymbol++
-			a.posNoSymbol = append(a.posNoSymbol, m.Start)
+			for _, m := range A.Search(textNoSymbol) {
+				start := mapToOriginalIndex(noSymbolMap, m.Start)
+				end := mapToOriginalIndex(noSymbolMap, m.End-1) + 1
+				addHit(m.Word, matchTypeExactNoSymbol, start, end, true, false)
+			}
+		}
+
+		if applied.NormalizeMatch {
+			for _, m := range A.Search(normalized.NormalizedText) {
+				start := mapToOriginalIndex(normalized.IndexMap, m.Start)
+				end := mapToOriginalIndex(normalized.IndexMap, m.End-1) + 1
+				addHit(m.Word, matchTypeExactNormalized, start, end, true, false)
+			}
+		}
+
+		if applied.FuzzyMatch {
+			idx := d.fuzzyIndex[cat]
+			if idx != nil && idx.Automaton != nil {
+				for _, m := range idx.Automaton.Search(aggressive.NormalizedText) {
+					candidates := idx.AliasToKW[m.Word]
+					start := mapToOriginalIndex(aggressive.IndexMap, m.Start)
+					end := mapToOriginalIndex(aggressive.IndexMap, m.End-1) + 1
+					for _, kw := range candidates {
+						addHit(kw, matchTypeFuzzy, start, end, true, false)
+					}
+				}
+			}
+		}
+
+		if applied.PinyinMatch {
+			idx := d.pinyinIndex[cat]
+			if idx != nil && idx.Automaton != nil {
+				for _, m := range idx.Automaton.Search(aggressive.NormalizedText) {
+					candidates := idx.AliasToKW[m.Word]
+					start := mapToOriginalIndex(aggressive.IndexMap, m.Start)
+					end := mapToOriginalIndex(aggressive.IndexMap, m.End-1) + 1
+					for _, kw := range candidates {
+						addHit(kw, matchTypePinyin, start, end, true, true)
+					}
+				}
+			}
 		}
 
 		if len(aggm) == 0 {
 			continue
 		}
 
-		cr := CategoryResult{
-			Stats: map[string]int{"high": 0, "low": 0},
-		}
-
-		for w, a := range aggm {
-			total := a.countRaw + a.countNoSymbol
+		cr := CategoryResult{Stats: map[string]int{"high": 0, "low": 0}}
+		wordKeys := sortedWordAggKeys(aggm)
+		for _, w := range wordKeys {
+			a := aggm[w]
+			total := sumCountBy(a.countBy)
 			if total == 0 {
 				continue
 			}
+			occurrenceCount := len(wordOccurrenceSet[w])
 			lvl, orig := d.levelOf(cat, w)
+			a.level = lvl
+			a.origLevel = orig
 			cr.Stats[lvl]++
 
 			h := WordHit{
-				Word:              w,
-				CountRaw:          a.countRaw,
-				CountNoSymbol:     a.countNoSymbol,
-				TotalCount:        total,
-				Level:             lvl,
-				OriginalLevel:     orig,
-				PositionsRaw:      a.posRaw,
-				PositionsNoSymbol: a.posNoSymbol,
+				Word:                w,
+				Category:            cat,
+				CountRaw:            a.countBy[matchTypeExactRaw],
+				CountNoSymbol:       a.countBy[matchTypeExactNoSymbol],
+				CountNormalized:     a.countBy[matchTypeExactNormalized],
+				CountFuzzy:          a.countBy[matchTypeFuzzy],
+				CountPinyin:         a.countBy[matchTypePinyin],
+				TotalCount:          total,
+				OccurrenceCount:     occurrenceCount,
+				Level:               lvl,
+				OriginalLevel:       orig,
+				MatchMethods:        a.matchMethods(),
+				Positions:           mergeAndSortPositions(a.posByType),
+				PositionsRaw:        append([]int(nil), a.posByType[matchTypeExactRaw]...),
+				PositionsNoSymbol:   append([]int(nil), a.posByType[matchTypeExactNoSymbol]...),
+				PositionsNormalized: append([]int(nil), a.posByType[matchTypeExactNormalized]...),
+				PositionsFuzzy:      append([]int(nil), a.posByType[matchTypeFuzzy]...),
+				PositionsPinyin:     append([]int(nil), a.posByType[matchTypePinyin]...),
 			}
 			cr.Words = append(cr.Words, h)
 			resp.DetectedWords = append(resp.DetectedWords, h)
@@ -307,31 +476,250 @@ func (d *Detector) Detect(text string, categories []string) DetectResponse {
 		resp.TotalCount += cr.Count
 	}
 
-	// 风险等级
-	if resp.TotalCount > 0 {
-		highCnt := 0
-		for _, w := range resp.DetectedWords {
-			if w.Level == "high" {
-				highCnt++
+	for i := range resp.HitEvidences {
+		e := &resp.HitEvidences[i]
+		lvl, _ := d.levelOf(e.Category, e.Word)
+		e.RiskLevel = lvl
+	}
+
+	for _, occ := range occurrenceMap {
+		resp.TotalOccurrenceCount++
+		resp.RiskOccurrence[occ.RiskLevel]++
+
+		groupKey := occ.Category + "@@" + occ.Word + "@@" + occ.RiskLevel
+		group := maskGroupMap[groupKey]
+		if group == nil {
+			group = &maskGroupAgg{
+				SensitiveWord: occ.Word,
+				Category:      occ.Category,
+				RiskLevel:     occ.RiskLevel,
+				MatchedSet:    map[string]struct{}{},
 			}
+			maskGroupMap[groupKey] = group
 		}
-		if highCnt > 0 {
+		group.MatchedSet[occ.MatchedText] = struct{}{}
+	}
+
+	// 风险等级
+	if resp.TotalOccurrenceCount > 0 || resp.TotalCount > 0 {
+		resp.HasSensitive = true
+		switch {
+		case resp.RiskOccurrence["high"] > 0:
 			resp.RiskLevel = "high"
-		} else {
+		case resp.RiskOccurrence["medium"] > 0:
+			resp.RiskLevel = "medium"
+		default:
 			resp.RiskLevel = "low"
 		}
-		resp.HasSensitive = true
 	}
 
 	// 分类统计摘要
 	for cat, data := range resp.Categories {
 		resp.CategorySummary[cat] = map[string]int{
-			"total": data.Count,
-			"high":  data.Stats["high"],
-			"low":   data.Stats["low"],
+			"total":  data.Count,
+			"high":   data.Stats["high"],
+			"medium": 0,
+			"low":    data.Stats["low"],
 		}
 	}
+
+	maskKeys := make([]string, 0, len(maskGroupMap))
+	for key := range maskGroupMap {
+		maskKeys = append(maskKeys, key)
+	}
+	sort.Strings(maskKeys)
+
+	for _, key := range maskKeys {
+		group := maskGroupMap[key]
+		matchedTexts := make([]string, 0, len(group.MatchedSet))
+		for text := range group.MatchedSet {
+			matchedTexts = append(matchedTexts, text)
+		}
+		sort.Slice(matchedTexts, func(i, j int) bool {
+			ri := []rune(matchedTexts[i])
+			rj := []rune(matchedTexts[j])
+			if len(ri) != len(rj) {
+				return len(ri) > len(rj)
+			}
+			return matchedTexts[i] < matchedTexts[j]
+		})
+		resp.MaskSuggestions = append(resp.MaskSuggestions, MaskSuggestion{
+			SensitiveWord: group.SensitiveWord,
+			Category:      group.Category,
+			RiskLevel:     group.RiskLevel,
+			MatchedTexts:  matchedTexts,
+		})
+	}
+
 	return resp
+}
+
+func (d *Detector) resolveCategories(categories []string) []string {
+	if len(categories) == 0 {
+		categories = make([]string, 0, len(d.automata))
+		for cat := range d.automata {
+			categories = append(categories, cat)
+		}
+	}
+	uniq := make(map[string]struct{}, len(categories))
+	for _, cat := range categories {
+		if _, ok := d.automata[cat]; !ok {
+			continue
+		}
+		uniq[cat] = struct{}{}
+	}
+	out := make([]string, 0, len(uniq))
+	for cat := range uniq {
+		out = append(out, cat)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (d *Detector) resolveOptions(options *DetectOptions) DetectOptions {
+	applied := d.defaultOptions
+	if options != nil {
+		applied = *options
+		if !applied.ExactMatch && !applied.NormalizeMatch && !applied.FuzzyMatch && !applied.PinyinMatch {
+			applied.ExactMatch = true
+		}
+	}
+
+	if applied.MappingMode == "" {
+		applied.MappingMode = d.defaultOptions.MappingMode
+	}
+	if applied.MappingMode != MappingModeIncremental && applied.MappingMode != MappingModeOverride {
+		applied.MappingMode = MappingModeIncremental
+	}
+	applied.CustomMappings = sanitizeTermMappings(applied.CustomMappings)
+	if !applied.EnableTermMapping {
+		applied.CustomMappings = nil
+	}
+
+	if !d.config.EnableNormalize {
+		applied.NormalizeMatch = false
+	}
+	if !d.config.EnableFuzzy {
+		applied.FuzzyMatch = false
+	}
+	if !d.config.EnablePinyin {
+		applied.PinyinMatch = false
+	}
+	return applied
+}
+
+func sanitizeTermMappings(mappings []TermMapping) []TermMapping {
+	if len(mappings) == 0 {
+		return nil
+	}
+
+	seen := make(map[string]struct{}, len(mappings))
+	out := make([]TermMapping, 0, len(mappings))
+	for _, m := range mappings {
+		from := strings.TrimSpace(m.From)
+		to := strings.TrimSpace(m.To)
+		if from == "" || to == "" {
+			continue
+		}
+		key := from + "=>" + to
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, TermMapping{From: from, To: to})
+	}
+	return out
+}
+
+func stripSymbolsWithMap(text string) (string, []int) {
+	runes := []rune(text)
+	out := make([]rune, 0, len(runes))
+	idx := make([]int, 0, len(runes))
+	for i, r := range runes {
+		if keepNoSymbolRune(r) {
+			out = append(out, r)
+			idx = append(idx, i)
+		}
+	}
+	return string(out), idx
+}
+
+func keepNoSymbolRune(r rune) bool {
+	if unicode.IsLetter(r) || unicode.IsNumber(r) {
+		return true
+	}
+	return r == '_' || r == '，' || r == '。'
+}
+
+func countTextWords(text string) int {
+	count := 0
+	inAlnumWord := false
+	for _, r := range text {
+		if unicode.IsSpace(r) {
+			inAlnumWord = false
+			continue
+		}
+		if unicode.In(r, unicode.Han) {
+			count++
+			inAlnumWord = false
+			continue
+		}
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			if !inAlnumWord {
+				count++
+				inAlnumWord = true
+			}
+			continue
+		}
+		inAlnumWord = false
+	}
+	return count
+}
+
+func safeSliceRunes(s string, start, end int) string {
+	rs := []rune(s)
+	if start < 0 {
+		start = 0
+	}
+	if end > len(rs) {
+		end = len(rs)
+	}
+	if start >= end || start >= len(rs) {
+		return ""
+	}
+	return string(rs[start:end])
+}
+
+func sumCountBy(m map[string]int) int {
+	total := 0
+	for _, c := range m {
+		total += c
+	}
+	return total
+}
+
+func sortedWordAggKeys(m map[string]*wordAgg) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func mergeAndSortPositions(byType map[string][]int) []int {
+	uniq := map[int]struct{}{}
+	for _, posList := range byType {
+		for _, p := range posList {
+			uniq[p] = struct{}{}
+		}
+	}
+	res := make([]int, 0, len(uniq))
+	for p := range uniq {
+		res = append(res, p)
+	}
+	sort.Ints(res)
+	return res
 }
 
 func (d *Detector) Statistics() map[string]int {

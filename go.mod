@@ -6,6 +6,7 @@ require (
 	// github.com/cloudflare/ahocorasick v0.0.0-20240916140611-054963ec9396
 	github.com/gin-contrib/cors v1.7.5
 	github.com/gin-gonic/gin v1.11.0
+	github.com/mozillazg/go-pinyin v0.21.0
 )
 
 require (
